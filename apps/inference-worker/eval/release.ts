@@ -79,7 +79,7 @@ async function fmtRelease(transcript: string, precedingText?: string) {
   return { text: b.text ?? transcript, outcome: b.status?.outcome ?? `http ${res.status}`, ms: performance.now() - t }
 }
 async function rules(transcript: string, precedingText?: string) {
-  const out = await formatTranscript({ transcript, mode: 'smart', context: { category: 'unknown', ...(precedingText ? { precedingText } : {}) } } as never, null)
+  const out = await formatTranscript({ transcript, mode: 'smart', context: { category: 'unknown', dictionary: [], ...(precedingText ? { precedingText } : {}) } } as never, null)
   return out.text
 }
 /** Capitals that do not start a sentence and are not capitalized in the reference (not names, not "I"). */

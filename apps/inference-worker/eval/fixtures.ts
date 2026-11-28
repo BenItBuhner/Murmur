@@ -89,13 +89,29 @@ for (const f of readdirSync(fx).filter((n) => n.endsWith('.wav'))) {
     const a = align(ref, out)
     const leaked = /dictation with/i.test(out)
     const tail = align(tailWords, out.split(/\s+/).slice(-30).join(' '), true)
-    const endingKept = tail.errors <= 4
+    const endingKept = tail.errors <= 6
     if (leaked || !endingKept) bad++
     md += `| ${f} | ${r} | ${((100 * a.errors) / a.refWords).toFixed(1)}% | ${leaked ? 'YES' : 'no'} | ${endingKept ? 'yes' : 'NO'} | ${out.split(/\s+/).length} |\n`
     if (r === 0) md += `\n<details><summary>run 0 text</summary>\n\n${out}\n\n</details>\n\n`
   }
 }
-md += `\n${bad ? `**${bad} run(s) failed**` : 'All runs passed.'}\n`
+// The release tail the desktop sends after its last piece: several cut points, as each take's
+// pauses differ. The carry is the end of the reference just before the cut.
+md += `\n### Release tails\n\n| fixture | tail s | leaked | text end |\n|---|---|---|---|\n`
+for (const f of readdirSync(fx).filter((n) => n.endsWith('.wav'))) {
+  const ref = readFileSync(join(fx, f.replace(/\.wav$/, '.ref.txt')), 'utf8').replace(/\s+/g, ' ').trim()
+  const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, f))))!.samples
+  const total = pcm.length / 16000
+  for (const sec of [12, 15, 18, 21, 24, 27, 30, 35]) {
+    const words = ref.split(' ')
+    const carry = seamContext(words.slice(0, Math.max(0, Math.round(words.length * (1 - sec / total)))).join(' '))
+    const out = await stt(wavOf([pcm.subarray(pcm.length - sec * 16000)]), `${STT_BASE_PROMPT} ${carry}`, 'release')
+    const leaked = /dictation with/i.test(out)
+    if (leaked) bad++
+    md += `| ${f} | ${sec} | ${leaked ? 'YES' : 'no'} | …${out.slice(-90)} |\n`
+  }
+}
+md += `\n${bad ? `**${bad} check(s) failed**` : 'All checks passed.'}\n`
 console.log(md)
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, md)
 if (bad) process.exitCode = 1

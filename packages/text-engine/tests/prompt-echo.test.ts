@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { buildSttPrompt, STT_BASE_PROMPT } from '../src/dictionary'
-import { isPromptEcho, stripPromptEcho } from '../src/prompt-echo'
+import { cutPromptLeak, isPromptEcho, promptLeakAt, stripPromptEcho } from '../src/prompt-echo'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { isSilenceHallucination } from '../src/hallucination'
 
 const VOCAB = 'Vocabulary: Murmur, Wispr Flow, Claude Code. Dictation with punctuation.'
@@ -81,5 +83,20 @@ describe('silence phrases', () => {
     expect(isSilenceHallucination('The End')).toBe(true)
     expect(isSilenceHallucination('The end.')).toBe(true)
     expect(isSilenceHallucination('The end of the story.')).toBe(false)
+  })
+})
+
+describe('prompt leak (Nov 27 2026 hands-free take)', () => {
+  const raw = readFileSync(join(__dirname, 'fixtures/instruction-leak-raw.txt'), 'utf8')
+  it('finds and cuts the leaked "Dictation with…" sentences', () => {
+    expect(promptLeakAt(raw, 'Dictation with punctuation.')).toBeGreaterThan(0)
+    const cut = cutPromptLeak(raw, 'Vocabulary: Ephemeris. Dictation with punctuation. carry words')
+    expect(cut).not.toMatch(/Dictation with/)
+    expect(cut.endsWith('more and more ambiguous applications.')).toBe(true)
+  })
+  it('never flags without a style hint, or a sentence that only shares one word', () => {
+    expect(promptLeakAt(raw, undefined)).toBe(-1)
+    expect(promptLeakAt('Dictation is fun.', 'Dictation with punctuation.')).toBe(-1)
+    expect(promptLeakAt('Murmur ships today.', 'Vocabulary: Murmur ships. Dictation with punctuation.')).toBe(-1)
   })
 })

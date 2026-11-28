@@ -131,7 +131,7 @@ export {
   trailingStockPhrase,
   type TimedWord
 } from './hallucination'
-export { isPromptEcho, stripPromptEcho } from './prompt-echo'
+export { isPromptEcho, stripPromptEcho, promptLeakAt, cutPromptLeak } from './prompt-echo'
 export {
   joinSeam,
   joinPieces,

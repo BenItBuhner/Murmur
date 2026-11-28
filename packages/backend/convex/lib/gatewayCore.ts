@@ -3,7 +3,7 @@ import { messageAsEventStream, toAnthropicMessage, toChatRequest } from './agent
 import { formatTranscript } from '../../../text-engine/src/format'
 import { finish } from '../../../text-engine/src/cleanup'
 import { dropSilentSegments } from '../../../text-engine/src/hallucination'
-import { stripPromptEcho } from '../../../text-engine/src/prompt-echo'
+import { cutPromptLeak, promptLeakAt, stripPromptEcho } from '../../../text-engine/src/prompt-echo'
 import { dropNoSpeechAnswer } from '../../../text-engine/src/no-speech'
 import { sttLanguageField } from '../../../text-engine/src/languages'
 import { joinPieces, joinSeam, stripEcho } from '../../../text-engine/src/seam'
@@ -310,7 +310,7 @@ export async function handleTranscriptions(
   // Models that cannot give segments or timings (the background/hedge pool: NVIDIA Riva) are asked
   // for plain JSON; asking them for verbose_json made the proxy skip them for its Groq fallback.
   const plainOnly = (m: string): boolean => m === upstream.bgModel || m === upstream.hedgeModel
-  const buildForm = (upstreamModel: string): FormData => {
+  const buildForm = (upstreamModel: string, withoutPrompt = false): FormData => {
     const form = new FormData()
     form.append(
       'file',
@@ -321,6 +321,7 @@ export async function handleTranscriptions(
     for (const [key, values] of Object.entries(fields)) {
       if (!STT_PASSTHROUGH_FIELDS.has(key) || key === 'response_format') continue
       if (plainOnly(upstreamModel) && key.startsWith('timestamp_granularities')) continue
+      if (withoutPrompt && key === 'prompt') continue
       // Clients speak to the Murmur alias and send the singular `language`; an OpenAI gpt-transcribe
       // upstream takes `languages[]` instead.
       const upstreamKey = key === 'language' ? sttLanguageField(upstreamModel) : key
@@ -334,10 +335,10 @@ export async function handleTranscriptions(
   // One budget for the request, clip length included: a second model call (below) gets what is left.
   const budgetMs = sttBudgetMs(readUpstreamBudgets(hooks.env).stt, seconds)
   const started = Date.now()
-  const transcribe = (upstreamModel: string) =>
+  const transcribe = (upstreamModel: string, withoutPrompt = false) =>
     callUpstream(
       `${upstream.baseUrl}/audio/transcriptions`,
-      () => ({ method: 'POST', headers, body: buildForm(upstreamModel) }),
+      () => ({ method: 'POST', headers, body: buildForm(upstreamModel, withoutPrompt) }),
       Math.max(1_000, budgetMs - (Date.now() - started))
     )
 
@@ -447,6 +448,7 @@ export async function handleTranscriptions(
   const measured = measuredSeconds(file.data)
   let silenced = 0
   let echoed = false
+  let leaked: 'cut' | 'redecoded' | null = null
   let noSpeechReason: string | null = null
   if (json && (upstreamFormat === 'verbose_json' || upstreamFormat === 'json')) {
     const clipSec = measured ?? (typeof json.duration === 'number' ? json.duration : seconds)
@@ -469,6 +471,36 @@ export async function handleTranscriptions(
       noSpeechReason = noSpeech.reason
       json = { ...json, text: noSpeech.text, ...(noSpeech.segments ? { segments: noSpeech.segments } : {}) }
       dropped ??= { text: noSpeech.text, segments: undefined }
+    }
+    // The style hint leaking into speech the model could not follow ("Dictation with a modern
+    // history of the image…", Nov 27 2026): the clip is decoded again on the normal model without
+    // a prompt, and that answer is used when it has no leak; otherwise the leak is cut off.
+    const prompt = fields.prompt?.[0]
+    if (promptLeakAt(typeof json.text === 'string' ? json.text : '', prompt) >= 0) {
+      leaked = 'cut'
+      const again = await transcribe(normalStt ?? usedModel, true)
+      let redone: typeof json | undefined
+      if (again.kind === 'response' && again.res.ok) {
+        try {
+          redone = JSON.parse(again.text) as typeof json
+        } catch {
+          redone = undefined
+        }
+      }
+      const redoneText = typeof redone?.text === 'string' ? redone.text : ''
+      if (redone && redoneText.trim() && promptLeakAt(redoneText, prompt) < 0) {
+        leaked = 'redecoded'
+        json = redone
+        const again2 = dropSilentSegments(json, clipSec)
+        if (again2) json = { ...json, text: again2.text, ...(again2.segments ? { segments: again2.segments } : {}) }
+      } else {
+        const cutText = cutPromptLeak(String(json.text ?? ''), prompt)
+        const segs = Array.isArray(json.segments) ? (json.segments as { text?: unknown }[]) : null
+        const first = segs ? segs.findIndex((seg) => promptLeakAt(String(seg.text ?? '').trim(), prompt) >= 0) : -1
+        json = { ...json, text: cutText, ...(segs && first >= 0 ? { segments: segs.slice(0, first) } : {}) }
+      }
+      dropped ??= { text: String(json.text ?? ''), segments: undefined }
+      console.warn(`[gateway] stt prompt leak ${leaked} (clip ${clipSec.toFixed(1)} s)`)
     }
     // The client asked for JSON: the plain answer, as before.
     const verbose = Array.isArray(json.segments)
@@ -497,7 +529,7 @@ export async function handleTranscriptions(
     ...(attempt.attempts > 1 ? { attempts: attempt.attempts } : {})
   }
   console.log(
-    `[gateway] stt plan=${gate.plan} tier=${tier} speed=${speedNote} model=${trace.role} seconds=${billed.toFixed(1)} words=${words}${silenced ? ` silenced=${silenced}` : ''}${echoed ? ' prompt_echo=dropped' : ''}${noSpeechReason ? ` no_speech=${noSpeechReason}` : ''} upstreamMs=${trace.ms}${attempt.attempts > 1 ? ` attempts=${attempt.attempts}` : ''}${first.hedged ? ` hedged=${first.failover ? 'failover' : 'slow'}` : ''}`
+    `[gateway] stt plan=${gate.plan} tier=${tier} speed=${speedNote} model=${trace.role} seconds=${billed.toFixed(1)} words=${words}${silenced ? ` silenced=${silenced}` : ''}${echoed ? ' prompt_echo=dropped' : ''}${leaked ? ` prompt_leak=${leaked}` : ''}${noSpeechReason ? ` no_speech=${noSpeechReason}` : ''} upstreamMs=${trace.ms}${attempt.attempts > 1 ? ` attempts=${attempt.attempts}` : ''}${first.hedged ? ` hedged=${first.failover ? 'failover' : 'slow'}` : ''}`
   )
   const responseHeaders: Record<string, string> = {
     'content-type': upstreamType,

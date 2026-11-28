@@ -130,3 +130,44 @@ describe('the prompt read back to a clip without speech (Oct 29 2026)', () => {
     expect((await res2.json()).text).toBe(' We should ship Wispr Flow parity next.')
   })
 })
+
+describe('the style hint leaking into real speech (Nov 27 2026)', () => {
+  const PROMPT = 'Dictation with punctuation. and more so than ever'
+  const LEAK =
+    ' ambiguous applications. Dictation with a modern history of the image that made a test of the text. Dictation with a standard text, which is dedicated to the end of the image.'
+
+  it('decodes the clip again without the prompt and keeps that answer', async () => {
+    stubEnv(STT_ENV)
+    const prompts: Array<string | null> = []
+    stubFetch(async (_url, init) => {
+      const form = init.body as FormData
+      prompts.push((form.get('prompt') as string | null) ?? null)
+      return prompts.length === 1
+        ? jsonResponse({ text: LEAK, duration: 20, segments: [{ text: ' ambiguous applications.', no_speech_prob: 0 }, { text: ' Dictation with a modern history of the image that made a test of the text.', no_speech_prob: 0 }] })
+        : jsonResponse({ text: ' ambiguous applications, such as DaVinci Resolve and Blender.', duration: 20, segments: [{ text: ' ambiguous applications, such as DaVinci Resolve and Blender.', no_speech_prob: 0 }] })
+    })
+    const t = setup()
+    const res = await t.withIdentity(ada).fetch('/v1/audio/transcriptions', await sttRequest(makeSpokenWav(20), { prompt: PROMPT }))
+    const body = await res.json()
+    expect(prompts).toEqual([PROMPT, null])
+    expect(body.text).toContain('DaVinci Resolve')
+    expect(body.text).not.toMatch(/Dictation with/)
+  })
+
+  it('cuts the leak off when the second answer leaks too', async () => {
+    stubEnv(STT_ENV)
+    stubFetch(() => jsonResponse({ text: LEAK, duration: 20 }))
+    const t = setup()
+    const res = await t.withIdentity(ada).fetch('/v1/audio/transcriptions', await sttRequest(makeSpokenWav(20), { prompt: PROMPT }))
+    expect((await res.json()).text.trim()).toBe('ambiguous applications.')
+  })
+
+  it('leaves a clean answer alone with one upstream call', async () => {
+    stubEnv(STT_ENV)
+    const calls = stubFetch(() => jsonResponse({ text: ' I said dictation with care, really.', duration: 4 }))
+    const t = setup()
+    const res = await t.withIdentity(ada).fetch('/v1/audio/transcriptions', await sttRequest(makeSpokenWav(4), { prompt: PROMPT }))
+    expect((await res.json()).text).toBe(' I said dictation with care, really.')
+    expect(calls.filter((c) => c.url.includes('/audio/transcriptions'))).toHaveLength(1)
+  })
+})

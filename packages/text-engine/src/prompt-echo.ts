@@ -51,3 +51,36 @@ export function stripPromptEcho(text: string, prompt: string | null | undefined)
   if (keep.length === sentences.length) return text
   return keep.join('').trim()
 }
+
+/**
+ * A sentence that opens with the first words of one of the prompt's own sentences but goes on
+ * with something else: the prompt leaking into speech it could not decode. Nov 27 2026: the last
+ * 21 s of a 3:48 hands-free take came back as "Dictation with a modern history of the image…
+ * Dictation with a standard text, which is dedicated to the end of the image." over real speech.
+ * An exact read-back is isPromptEcho; this catches the paraphrase. Only a suspicion: the gateway
+ * decodes the clip again without the prompt and keeps whichever answer has no leak.
+ */
+export function promptLeakAt(text: string, prompt: string | null | undefined): number {
+  if (!text || !prompt) return -1
+  const openers = (prompt.match(SENTENCE) ?? [])
+    .map((s) => wordsOf(s))
+    // Only the style hint ("Dictation with punctuation."): a carried seam or the vocabulary
+    // list are the speaker's own words, which they may well say again.
+    .filter((w) => w.includes('punctuation') && w[0] !== 'vocabulary')
+    .map((w) => w.slice(0, 2))
+    .filter((w) => w.length === 2)
+  if (!openers.length) return -1
+  let at = 0
+  for (const s of text.match(SENTENCE) ?? [text]) {
+    const w = wordsOf(s)
+    if (w.length >= 2 && openers.some((o) => o[0] === w[0] && o[1] === w[1])) return at + (s.length - s.trimStart().length)
+    at += s.length
+  }
+  return -1
+}
+
+/** The transcript cut before a prompt leak (see promptLeakAt); unchanged when there is none. */
+export function cutPromptLeak(text: string, prompt: string | null | undefined): string {
+  const at = promptLeakAt(text, prompt)
+  return at < 0 ? text : text.slice(0, at).trimEnd()
+}

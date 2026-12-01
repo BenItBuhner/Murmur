@@ -26,10 +26,25 @@ async function userByClerk(
     .unique()
 }
 
-async function drop(ctx: MutationCtx, row: Row): Promise<string | null> {
+/**
+ * Whether expiry may delete a row's legacy Convex `audio` file. Off unless
+ * TIMELINE_CONVEX_AUDIO_DELETE=on: the Nov 15-20 wavs are all past the keep window, and nobody has
+ * agreed to lose them. While off, rows that still hold Convex audio are kept (row and file) and
+ * skipped. `dropStorage` stays the explicit delete, after the copy is verified.
+ */
+export function convexAudioDeleteOn(): boolean {
+  return process.env.TIMELINE_CONVEX_AUDIO_DELETE === 'on'
+}
+
+/** Whether expiry has to keep this row because it still holds a Convex file. */
+const keepsConvexAudio = (row: Row): boolean => !!row.audio && !convexAudioDeleteOn()
+
+/** Deletes an expired row (and, with the flag on, its Convex file). Returns null when kept. */
+async function drop(ctx: MutationCtx, row: Row): Promise<{ objectKey: string | null } | null> {
+  if (keepsConvexAudio(row)) return null
   if (row.audio) await ctx.storage.delete(row.audio).catch(() => undefined)
   await ctx.db.delete('timelineChunks', row._id)
-  return row.objectKey ?? null
+  return { objectKey: row.objectKey ?? null }
 }
 
 /** Chunks the desktop has not taken yet, oldest first. */
@@ -65,8 +80,9 @@ export const ack = authedMutation({
         q.eq('userId', ctx.user._id).lt('_creationTime', Date.now() - KEEP_MS)
       )
       .take(100)
-    for (const r of stale) await drop(ctx, r)
-    return { taken, removed: stale.length }
+    let removed = 0
+    for (const r of stale) if (await drop(ctx, r)) removed++
+    return { taken, removed }
   }
 })
 
@@ -117,7 +133,9 @@ export const store = internalMutation({
       )
       .unique()
     if (existing) {
-      if (existing.audio && existing.audio !== audio) await ctx.storage.delete(existing.audio)
+      // A replaced legacy file is only deleted with the flag on; otherwise it is left in storage.
+      if (existing.audio && existing.audio !== audio && convexAudioDeleteOn())
+        await ctx.storage.delete(existing.audio)
       const replaced = existing.objectKey && existing.objectKey !== objectKey ? existing.objectKey : null
       await ctx.db.patch('timelineChunks', existing._id, row)
       return { replacedObjectKey: replaced }
@@ -135,27 +153,51 @@ const SWEEP_BATCH = 50
  * per run; a backlog schedules the next batch. The text is the same week-long cache as the audio.
  */
 export const sweepExpired = internalMutation({
-  args: { now: v.optional(v.number()) },
+  args: {
+    now: v.optional(v.number()),
+    cursor: v.optional(v.union(v.string(), v.null())),
+    /** The Worker pages itself (it needs every page's object keys), so it turns this off. */
+    schedule: v.optional(v.boolean())
+  },
   returns: v.object({
     removed: v.number(),
+    /** Expired rows left in place because they still hold Convex audio and the flag is off. */
+    kept: v.number(),
     more: v.boolean(),
+    /** Where the next page starts; pass it back as `cursor` with the same `now`. */
+    cursor: v.union(v.string(), v.null()),
+    now: v.number(),
     /** R2 keys the caller (the inference Worker) still has to delete. Convex has no R2 binding. */
     objectKeys: v.array(v.string())
   }),
   handler: async (ctx, args) => {
-    const cutoff = (args.now ?? Date.now()) - KEEP_MS
-    const rows = await ctx.db.query('timelineChunks').order('asc').take(SWEEP_BATCH)
+    const now = args.now ?? Date.now()
+    const cutoff = now - KEEP_MS
+    // Pages through expired rows only, so kept rows never stall the sweep behind them.
+    const page = await ctx.db
+      .query('timelineChunks')
+      .withIndex('by_creation_time', (q) => q.lt('_creationTime', cutoff))
+      .order('asc')
+      .paginate({ cursor: args.cursor ?? null, numItems: SWEEP_BATCH })
     let removed = 0
+    let kept = 0
     const objectKeys: string[] = []
-    for (const row of rows) {
-      if (row._creationTime >= cutoff) return { removed, more: false, objectKeys }
-      const key = await drop(ctx, row)
-      if (key) objectKeys.push(key)
+    for (const row of page.page) {
+      const dropped = await drop(ctx, row)
+      if (!dropped) {
+        kept++
+        continue
+      }
+      if (dropped.objectKey) objectKeys.push(dropped.objectKey)
       removed++
     }
-    const more = rows.length === SWEEP_BATCH
-    if (more) await ctx.scheduler.runAfter(0, internal.timeline.sweepExpired, {})
-    return { removed, more, objectKeys }
+    const more = !page.isDone
+    if (more && args.schedule !== false)
+      await ctx.scheduler.runAfter(0, internal.timeline.sweepExpired, {
+        now,
+        cursor: page.continueCursor
+      })
+    return { removed, kept, more, cursor: more ? page.continueCursor : null, now, objectKeys }
   }
 })
 
@@ -204,13 +246,31 @@ export const storagePage = internalQuery({
       cursor,
       numItems: Math.min(Math.max(1, numItems), 50)
     })
-    return {
-      files: page.page.map((file) => ({
+    const files: {
+      id: Id<'_storage'>
+      size: number
+      sha256: string
+      contentType: string | null
+      row: { id: Id<'timelineChunks'>; clerkId: string; device: string; startedAt: string } | null
+    }[] = []
+    for (const file of page.page) {
+      // The object key comes from the row, the way the Worker names it (timelineObjectKey).
+      const row = await ctx.db
+        .query('timelineChunks')
+        .withIndex('by_audio', (q) => q.eq('audio', file._id))
+        .first()
+      const user = row ? await ctx.db.get('users', row.userId) : null
+      files.push({
         id: file._id,
         size: file.size,
+        /** Base64, as Convex stores it. */
         sha256: file.sha256,
-        contentType: file.contentType ?? null
-      })),
+        contentType: file.contentType ?? null,
+        row: row && user ? { id: row._id, clerkId: user.clerkId, device: row.device, startedAt: row.startedAt } : null
+      })
+    }
+    return {
+      files,
       continueCursor: page.continueCursor,
       isDone: page.isDone
     }

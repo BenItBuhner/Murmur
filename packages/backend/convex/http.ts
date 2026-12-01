@@ -120,7 +120,12 @@ http.route({
   handler: httpAction(async (ctx, request) => {
     const denied = workerAuthorized(request, process.env.MURMUR_WORKER_SECRET)
     if (denied) return denied
-    const result = await ctx.runMutation(internal.timeline.sweepExpired, {})
+    const body = (await request.json().catch(() => null)) as { cursor?: unknown; now?: unknown } | null
+    const result = await ctx.runMutation(internal.timeline.sweepExpired, {
+      schedule: false,
+      cursor: typeof body?.cursor === 'string' ? body.cursor : null,
+      now: typeof body?.now === 'number' ? body.now : undefined
+    })
     return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
   })
 })

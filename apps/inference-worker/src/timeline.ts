@@ -220,10 +220,11 @@ export async function handleTimelineRefine(
 /** Ask Convex which rows aged out, then DELETE those objects on the home lab. */
 export async function sweepTimelineObjects(store: TimelineStore, link: ConvexLink): Promise<number> {
   let deleted = 0
+  let page: { cursor?: string | null; now?: number } = {}
   for (let i = 0; i < 20; i++) {
-    const res = await workerPost(link, '/worker/timeline/sweep', {})
+    const res = await workerPost(link, '/worker/timeline/sweep', page)
     if (!res.ok) throw new Error(`timeline sweep HTTP ${res.status}`)
-    const body = (await res.json()) as { objectKeys?: string[]; more?: boolean }
+    const body = (await res.json()) as { objectKeys?: string[]; more?: boolean; cursor?: string | null; now?: number }
     for (const key of body.objectKeys ?? []) {
       if (!key.startsWith('timeline/')) continue
       try {
@@ -233,7 +234,8 @@ export async function sweepTimelineObjects(store: TimelineStore, link: ConvexLin
         console.warn(`[timeline] delete ${key} failed: ${err instanceof Error ? err.message : err}`)
       }
     }
-    if (!body.more) break
+    if (!body.more || !body.cursor) break
+    page = { cursor: body.cursor, now: body.now }
   }
   return deleted
 }

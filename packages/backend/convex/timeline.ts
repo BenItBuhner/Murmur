@@ -246,7 +246,13 @@ export const storagePage = internalQuery({
       cursor,
       numItems: Math.min(Math.max(1, numItems), 50)
     })
-    const files = []
+    const files: {
+      id: Id<'_storage'>
+      size: number
+      sha256: string
+      contentType: string | null
+      row: { id: Id<'timelineChunks'>; clerkId: string; device: string; startedAt: string } | null
+    }[] = []
     for (const file of page.page) {
       // The object key comes from the row, the way the Worker names it (timelineObjectKey).
       const row = await ctx.db

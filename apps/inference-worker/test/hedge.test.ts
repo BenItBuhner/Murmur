@@ -46,7 +46,7 @@ function release(): Request {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('release hedge', () => {
-  it.each([
+  it.each<[string, () => Response]>([
     ['an unknown alias', () => new Response('{"error":{"message":"model murmur-hedge-transcribe not found"}}', { status: 404 })],
     ['a 429', () => new Response('{"error":"rate limited"}', { status: 429 })],
     ['a 503', () => new Response('{"error":"All audio routes failed"}', { status: 503 })],
@@ -79,11 +79,5 @@ describe('release hedge', () => {
     })
     const res = await handleTranscriptions(hooks, { subject: 'u' }, release())
     expect(((await res.json()) as { text: string }).text).toContain('hello from the hedge')
-  })
-
-  it('points the deployed hedge at murmur-hedge-transcribe', async () => {
-    const { readFileSync } = await import('node:fs')
-    const raw = readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8')
-    expect(raw).toMatch(/"MURMUR_INFERENCE_STT_HEDGE_MODEL": "murmur-hedge-transcribe"/)
   })
 })

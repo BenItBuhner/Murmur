@@ -647,6 +647,9 @@ object DictationController {
             val resolved = target.await()
             if (Wav.peakDb(pcm) < -48.0) return@ChunkStreamer ""
             val threshold = adaptiveThreshold(pcm, SAMPLE_RATE, -48.0)
+            // No voiced stretch worth a word (under 200 ms over the noise floor + 12 dB, never above -48 dB so steady speech counts; the floor
+            // never above -66 dB so quiet speech still counts): nothing is sent.
+            if (voicedMs(pcm, SAMPLE_RATE, minOf(adaptiveThreshold(pcm, SAMPLE_RATE, -66.0), -48.0)) < MIN_PIECE_SPEECH_MS) return@ChunkStreamer ""
             val started = System.currentTimeMillis()
             // The end of the piece before, when it has arrived, closes the prompt: Whisper reads it
             // as the text just before this audio, so a sentence the cut split carries on (desktop:
@@ -849,10 +852,19 @@ object DictationController {
                 async {
                     val first = withTimeoutOrNull((deadline - System.currentTimeMillis()).coerceAtLeast(1)) { runCatching { job.await() } }
                     first?.getOrNull()?.let { return@async it }
-                    resent.incrementAndGet()
                     val (from, to) = streamed.ranges[i]
                     val clip = pcm.copyOfRange(from.coerceIn(0, pcm.size), to.coerceIn(0, pcm.size))
                     if (clip.isEmpty() || Wav.peakDb(clip) < -48.0) return@async ""
+                    // The dictation's resends are used up: wait for a piece still out, or fail (the
+                    // caller takes its slower path) rather than asking the provider again and again.
+                    if (streamed.resends?.take() == false) {
+                        if (first == null) return@async withTimeoutOrNull(left() + 10_000) { job.await() } ?: throw ReleaseTimeoutException()
+                        throw first.exceptionOrNull() ?: ReleaseTimeoutException()
+                    }
+                    resent.incrementAndGet()
+                    // The server asked for a pause (Retry-After): honour it while the release has time.
+                    val after = (first?.exceptionOrNull() as? app.murmur.android.stt.SttException)?.retryAfterMs
+                    if (after != null && after > 0) kotlinx.coroutines.delay(minOf(after, (left() - 1_000).coerceAtLeast(0)))
                     val again = async { runCatching { gate.withPermit { resend(clip) } }.getOrNull() }
                     // Still running at the grace: the original may yet answer first.
                     val late = if (first == null) async { runCatching { job.await() }.getOrNull() } else null

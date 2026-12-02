@@ -13,6 +13,7 @@
  * the previous piece, as the desktop sends on seams). Writes <dir>/result-<tag>.json and prints a
  * markdown report (also appended to $GITHUB_STEP_SUMMARY).
  */
+import { evalEnv, plan } from './budget'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { handleFormat, handleTranscriptions, type GatewayHooks } from '../../../packages/backend/convex/lib/gatewayCore'
@@ -31,19 +32,9 @@ const dir = resolve(process.argv[2] ?? '/tmp/stt-eval')
 const runs = Number(process.argv[3] ?? 5)
 const tag = process.argv[4] ?? 'run'
 const only = process.env.STT_EVAL_ARMS?.split(',')
-const concurrency = Number(process.env.STT_EVAL_CONCURRENCY ?? 3)
+import { concurrency } from './budget'
 
-function wranglerVars(): Record<string, string> {
-  const raw = readFileSync(resolve(import.meta.dirname, '../wrangler.jsonc'), 'utf8')
-  const json = raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1')
-  return (JSON.parse(json) as { vars: Record<string, string> }).vars
-}
-const env: Record<string, string> = {
-  ...wranglerVars(),
-  MURMUR_INFERENCE_STT_KEY: process.env.MURMUR_INFERENCE_STT_KEY ?? '',
-  MURMUR_INFERENCE_LLM_KEY: process.env.MURMUR_INFERENCE_LLM_KEY ?? ''
-}
-for (const [k, v] of Object.entries(process.env)) if (k.startsWith('STT_EVAL_ENV_') && v) env[k.slice(13)] = v
+const env = evalEnv()
 if (!env.MURMUR_INFERENCE_STT_KEY) throw new Error('MURMUR_INFERENCE_STT_KEY is not set')
 
 const identity = { subject: 'stt-eval' }
@@ -172,6 +163,8 @@ async function pool<T>(items: T[], n: number, fn: (t: T) => Promise<void>) {
 const clips = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Clip[]
 const rows: Row[] = []
 const jobs = clips.flatMap((c) => arms.flatMap((a) => Array.from({ length: runs }, (_, r) => ({ c, a, r }))))
+// A gateway arm can make two audio requests (the hedge); a direct arm one.
+plan(jobs.reduce((n, j) => n + (j.a.name.startsWith('gateway') ? 2 : 1), 0), `run: ${clips.length} clips x ${arms.length} arms x ${runs} runs`)
 let done = 0
 await pool(jobs, concurrency, async ({ c, a, r }) => {
   const wav = new Uint8Array(readFileSync(join(dir, c.file)))

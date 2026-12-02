@@ -1,4 +1,5 @@
 /** Failure-case fixture eval; see below. */
+import { evalEnv, plan } from './budget'
 import { appendFileSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { handleFormat, handleTranscriptions, type GatewayHooks } from '../../../packages/backend/convex/lib/gatewayCore'
@@ -23,9 +24,7 @@ function wavOf(parts: Int16Array[]): Uint8Array {
 
 const dir = resolve(process.argv[2] ?? '/tmp/stt-eval')
 const runs = Number(process.argv[3] ?? 2)
-const raw = readFileSync(resolve(import.meta.dirname, '../wrangler.jsonc'), 'utf8')
-const vars = (JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1')) as { vars: Record<string, string> }).vars
-const env: Record<string, string> = { ...vars, MURMUR_INFERENCE_STT_KEY: process.env.MURMUR_INFERENCE_STT_KEY ?? '', MURMUR_INFERENCE_LLM_KEY: process.env.MURMUR_INFERENCE_LLM_KEY ?? '' }
+const env = evalEnv()
 const identity = { subject: 'stt-eval' }
 const hooks = {
   env,
@@ -73,6 +72,12 @@ const fx = resolve(import.meta.dirname, 'fixtures')
 const PIECE_SEC = 25
 let md = `## Failure-case fixtures (${runs} runs)\n\n| fixture | run | WER | leaked "Dictation with" | ending kept | words |\n|---|---|---|---|---|---|\n`
 let bad = 0
+{
+  // Pieces of each fixture per run, plus 8 release tails each; a release can be hedged (x2).
+  const wavs = readdirSync(fx).filter((n) => n.endsWith('.wav'))
+  const pieces = wavs.reduce((n, f) => n + Math.ceil(wavPcm16(new Uint8Array(readFileSync(join(fx, f))))!.samples.length / (PIECE_SEC * 16000)), 0)
+  plan(runs * (pieces + wavs.length) + wavs.length * 8 * 2, `fixtures: ${wavs.length} fixtures x ${runs} runs + release tails`)
+}
 for (const f of readdirSync(fx).filter((n) => n.endsWith('.wav'))) {
   const ref = readFileSync(join(fx, f.replace(/\.wav$/, '.ref.txt')), 'utf8').replace(/\s+/g, ' ').trim()
   const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, f))))!.samples

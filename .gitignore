@@ -21,3 +21,19 @@ apps/android/.kotlin
 
 # Benchmark output (apps/desktop/tests/bench)
 apps/desktop/bench-results/
+
+# Recordings are user data and APKs are release assets: never commit them. CI fails on audio, base64
+# audio and APK parts (scripts/check-no-audio.mjs). Public-domain or synthesized test clips go in
+# scripts/audio-allowlist.json with `git add -f`.
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.opus
+*.m4a
+*.webm
+*.aac
+*.amr
+*.apk.b64*
+*.wav.b64*
+apps/inference-worker/eval/fixtures-private/

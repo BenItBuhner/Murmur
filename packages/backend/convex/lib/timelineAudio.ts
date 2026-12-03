@@ -51,6 +51,31 @@ export function audioStats(pcm: Int16Array, rate: number): { rmsDb: number; spee
   }
 }
 
+/**
+ * Steady noise with no speech in it. Dec 1 2026: a PC on a constant -31..-43 dB noise floor sent
+ * ~100 pieces an hour; every 50 ms frame was over the -45 dB line, so speechRatio was 1.0. Speech
+ * rises and falls (the 90th-10th percentile spread of 50 ms levels is 25 dB or more, quiet and
+ * muffled speech included); hum and hiss stay within a few dB. Narrow and either always over the
+ * line or low on average means no words. Mean loudness alone is not used: quiet speech is -46 to
+ * -64 dB on average. Same rule as the Ephemeris desktop's all-day recorder.
+ */
+export function steadyNoise(pcm: Int16Array, rate: number): { rangeDb: number; flat: boolean } {
+  const frame = Math.max(1, Math.floor(rate / 20))
+  const levels: number[] = []
+  for (let f = 0; f + frame <= pcm.length; f += frame) {
+    let acc = 0
+    for (let k = f; k < f + frame; k++) acc += (pcm[k]! / 32768) ** 2
+    levels.push(20 * Math.log10(Math.max(1e-6, Math.sqrt(acc / frame))))
+  }
+  if (!levels.length) return { rangeDb: 0, flat: false }
+  const sorted = [...levels].sort((a, b) => a - b)
+  const at = (p: number): number => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))]!
+  const rangeDb = at(0.9) - at(0.1)
+  const mean = levels.reduce((a, b) => a + b, 0) / levels.length
+  const ratio = levels.filter((l) => l > -45).length / levels.length
+  return { rangeDb: Math.round(rangeDb * 10) / 10, flat: rangeDb < 8 && (ratio >= 0.9 || mean < -40) }
+}
+
 /** How worth keeping a piece is, 0..1, and why (same rules as Ephemeris's timeline). */
 export function scorePiece(p: {
   text: string

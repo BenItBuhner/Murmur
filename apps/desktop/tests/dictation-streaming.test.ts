@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SttError, type TranscribeOutput } from '@core/stt'
 import { defaultSettings, type Settings } from '@shared/settings'
 import { layoutText, type AppCategory } from '@engine'
@@ -32,10 +32,14 @@ const provider = vi.hoisted(() => ({
   /** Per request (1-based): how long it takes to answer, and whether it fails. */
   delays: {} as Record<number, number>,
   fail: new Set<number>(),
+  /** Every request fails like this ('' = none). */
+  failAll: '' as '' | '503' | '429',
   transcribe: async (input: { wav: Uint8Array }): Promise<TranscribeOutput> => {
     const n = ++provider.requests
     provider.sizes.push(input.wav.length)
     if (provider.delays[n]) await new Promise((r) => setTimeout(r, provider.delays[n]))
+    if (provider.failAll === '429') throw new SttError('rate limited', 'rate-limit', 429)
+    if (provider.failAll === '503') throw new SttError('upstream 503', 'server', 503)
     if (provider.fail.has(n)) throw new SttError('upstream 503', 'server')
     if (provider.failFirst && n === 1) throw new SttError('upstream 503', 'server')
     if (provider.outcome === 'timeout')
@@ -694,5 +698,111 @@ describe('speculating on the tail while the user speaks', () => {
     // Release STT is the last request; earlier ones were the piece and/or speculation.
     expect(entry.finalText.toLowerCase()).toContain(`part ${provider.requests}`)
     expect(entry.wordCount).toBeGreaterThan(0)
+  })
+})
+
+/**
+ * Requests per dictation, counted offline against a fake provider (Dec 1 2026: the speech
+ * provider's free tier is 100 requests a day per model from Dec 14). Printed for the PR.
+ */
+describe('requests per dictation', () => {
+  beforeEach(() => vi.stubEnv('MURMUR_TAIL_SPECULATION', '0'))
+  afterEach(() => vi.unstubAllEnvs())
+  const counts: string[] = []
+  afterAll(() => {
+    if (process.env.MURMUR_REQUEST_COUNTS)
+      writeFileSync(process.env.MURMUR_REQUEST_COUNTS, counts.join('\n'))
+  })
+  let dir: string
+  let controller: DictationController
+  let recorder: FakeRecorder
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'murmur-req-'))
+    const recordings = new RecordingStore(join(dir, 'recordings'))
+    provider.requests = 0
+    provider.sizes = []
+    provider.failFirst = false
+    provider.delays = {}
+    provider.fail = new Set()
+    provider.failAll = ''
+    provider.outcome = 'ok'
+    recorder = new FakeRecorder()
+    controller = new DictationController({
+      settings: new FakeSettings() as never,
+      history: new HistoryStore(dir, recordings),
+      recorder: recorder as never,
+      recordings,
+      hook: hook as never,
+      inference: inference as never,
+      overlay: { setState: () => undefined, playSound: () => undefined },
+      getActiveWindow: async () => ({ title: 'Notes', app: 'notes' })
+    })
+  })
+  afterEach(() => {
+    provider.failAll = ''
+    rmSync(dir, { recursive: true, force: true })
+  })
+  async function dictate(pcm: Int16Array): Promise<number> {
+    recorder.pcm = pcm
+    controller.handle({ type: 'start', mode: 'hold' })
+    await recorder.feedPaced(25)
+    controller.handle({ type: 'stop' })
+    for (let i = 0; i < 3000 && controller.isBusy; i++) await new Promise((r) => setTimeout(r, 10))
+    return provider.requests
+  }
+
+  it('healthy 50 s dictation', async () => {
+    const n = await dictate(sentences(50))
+    counts.push(`healthy 50 s: ${n}`)
+    expect(n).toBeLessThanOrEqual(4)
+  }, 40_000)
+
+  it('50 s with a 26 s silent stretch in the middle: the silent piece is not sent', async () => {
+    const pcm = sentences(50)
+    pcm.fill(0, 12 * SAMPLE_RATE, 38 * SAMPLE_RATE)
+    const n = await dictate(pcm)
+    counts.push(`50 s with 26 s of silence: ${n}`)
+    expect(n).toBeLessThanOrEqual(3)
+  }, 40_000)
+
+  it('provider answers 429 to everything: no piece is retried while speaking', async () => {
+    provider.failAll = '429'
+    const n = await dictate(sentences(50))
+    counts.push(`all 429: ${n}`)
+    expect(n).toBeLessThanOrEqual(2 + 3 + 3)
+  }, 40_000)
+
+  it('provider answers 503 to everything: resends stay inside the dictation budget', async () => {
+    provider.failAll = '503'
+    const n = await dictate(sentences(50))
+    counts.push(`all 503: ${n}`)
+    expect(n).toBeLessThanOrEqual(2 + 3 + 3)
+  }, 40_000)
+
+  it('a 3-minute dictation on a provider answering 503', async () => {
+    provider.failAll = '503'
+    const n = await dictate(sentences(180))
+    counts.push(`3 min, all 503: ${n}`)
+  }, 60_000)
+})
+
+describe('piece retry rules', () => {
+  it('never retries a 4xx or 429, waits 300-800 ms otherwise, and honours Retry-After', async () => {
+    const { pieceRetryDelay } = await import('../src/main/dictation/streaming')
+    const { errorFromResponse, parseRetryAfter } = await import('@core/stt')
+    expect(pieceRetryDelay(new SttError('rate limited', 'rate-limit', 429))).toBeNull()
+    expect(pieceRetryDelay(new SttError('bad', 'bad-request', 400))).toBeNull()
+    expect(pieceRetryDelay(new SttError('down', 'server', 503), () => 0.5)).toBe(550)
+    const reset = pieceRetryDelay(new Error('connection reset'))!
+    expect(reset).toBeGreaterThanOrEqual(300)
+    expect(reset).toBeLessThanOrEqual(800)
+    expect(
+      pieceRetryDelay(errorFromResponse(503, '{}', new Headers({ 'retry-after': '2' })), () => 0)
+    ).toBe(2000)
+    expect(
+      pieceRetryDelay(errorFromResponse(503, '{}', new Headers({ 'retry-after': '30' })))
+    ).toBeNull()
+    expect(parseRetryAfter('1.5')).toBe(1500)
+    expect(parseRetryAfter(new Date(Date.now() + 3000).toUTCString())).toBeGreaterThan(1000)
   })
 })

@@ -29,7 +29,11 @@
     "MURMUR_INFERENCE_STT_URL": "https://infer.techlitnow.com/v1",
     "MURMUR_INFERENCE_STT_MODEL": "transcribe-1",
     "MURMUR_INFERENCE_STT_FAST_MODEL": "murmur-fast-transcribe",
-    "MURMUR_INFERENCE_STT_HEDGE_MODEL": "murmur-bg-transcribe",
+    // The second request a release fires after MURMUR_INFERENCE_HEDGE_MS. Its own proxy alias
+    // (Gemini, then Riva, Groq last) so hedges do not spend the Groq free tier (100 a day per model
+    // from Dec 14 2026). The alias must exist in the model proxy before this is deployed; a hedge
+    // that errors (unknown alias, 4xx, 5xx) never fails or slows a dictation: the primary answers.
+    "MURMUR_INFERENCE_STT_HEDGE_MODEL": "murmur-hedge-transcribe",
     "MURMUR_INFERENCE_STT_RELEASE_FAST": "on",
     // Background pieces (sent while the user is still speaking, x-murmur-tier: background) go to
     // slower or cheaper pools; the release stays on the fastest ones and is hedged.

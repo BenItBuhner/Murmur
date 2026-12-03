@@ -1,6 +1,6 @@
 /** Failure-case fixture eval; see below. */
 import { evalEnv, plan } from './budget'
-import { appendFileSync, readdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { handleFormat, handleTranscriptions, type GatewayHooks } from '../../../packages/backend/convex/lib/gatewayCore'
 import { STT_BASE_PROMPT } from '../../../packages/text-engine/src/dictionary'
@@ -68,17 +68,21 @@ async function fmt(transcript: string, precedingText: string | undefined, last: 
  * cover the audio to its end (the reference's last words are present), and score WER against the
  * reference.  npx tsx eval/fixtures.ts _ [runs=3]
  */
-const fx = resolve(import.meta.dirname, 'fixtures')
+// Real recordings are user data and are not committed: put <name>.wav + <name>.ref.txt in
+// eval/fixtures-private (git-ignored) or point STT_FIXTURES_DIR at them.
+const fx = process.env.STT_FIXTURES_DIR ?? resolve(import.meta.dirname, 'fixtures-private')
+const fixtureFiles = existsSync(fx) ? readdirSync(fx).filter((n) => n.endsWith('.wav')) : []
+if (!fixtureFiles.length) console.error(`no fixtures in ${fx} (not committed; set STT_FIXTURES_DIR)`)
 const PIECE_SEC = 25
 let md = `## Failure-case fixtures (${runs} runs)\n\n| fixture | run | WER | leaked "Dictation with" | ending kept | words |\n|---|---|---|---|---|---|\n`
 let bad = 0
 {
   // Pieces of each fixture per run, plus 8 release tails each; a release can be hedged (x2).
-  const wavs = readdirSync(fx).filter((n) => n.endsWith('.wav'))
+  const wavs = fixtureFiles
   const pieces = wavs.reduce((n, f) => n + Math.ceil(wavPcm16(new Uint8Array(readFileSync(join(fx, f))))!.samples.length / (PIECE_SEC * 16000)), 0)
   plan(runs * (pieces + wavs.length) + wavs.length * 8 * 2, `fixtures: ${wavs.length} fixtures x ${runs} runs + release tails`)
 }
-for (const f of readdirSync(fx).filter((n) => n.endsWith('.wav'))) {
+for (const f of fixtureFiles) {
   const ref = readFileSync(join(fx, f.replace(/\.wav$/, '.ref.txt')), 'utf8').replace(/\s+/g, ' ').trim()
   const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, f))))!.samples
   const step = PIECE_SEC * 16000
@@ -103,7 +107,7 @@ for (const f of readdirSync(fx).filter((n) => n.endsWith('.wav'))) {
 // The release tail the desktop sends after its last piece: several cut points, as each take's
 // pauses differ. The carry is the end of the reference just before the cut.
 md += `\n### Release tails\n\n| fixture | tail s | leaked | text end |\n|---|---|---|---|\n`
-for (const f of readdirSync(fx).filter((n) => n.endsWith('.wav'))) {
+for (const f of fixtureFiles) {
   const ref = readFileSync(join(fx, f.replace(/\.wav$/, '.ref.txt')), 'utf8').replace(/\s+/g, ' ').trim()
   const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, f))))!.samples
   const total = pcm.length / 16000

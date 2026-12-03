@@ -1,0 +1,30 @@
+{
+  "_comment": "Only public-domain or synthesized clips. Entries match path AND sha256.",
+  "allow": [
+    {
+      "path": "apps/android/app/src/main/assets/fixtures/jfk.wav",
+      "sha256": "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+      "reason": "public domain: JFK inaugural address (1961), shipped as the Try-it demo clip"
+    },
+    {
+      "path": "apps/desktop/resources/fixtures/jfk.wav",
+      "sha256": "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+      "reason": "public domain: JFK inaugural address (1961), same clip as the Android demo"
+    },
+    {
+      "path": "packages/backend/tests/fixtures/jfk.ogg",
+      "sha256": "686c56d5e81278358e31f22eb38687c963e2f96333f6a8967933e5298a5ae213",
+      "reason": "public domain: JFK inaugural address (1961), Ogg copy for backend tests"
+    },
+    {
+      "path": "apps/android/app/src/test/resources/stop-phrase/end.wav",
+      "sha256": "a6b7e02dc99763be10420ea837b876a13426dfa69f503bbb60a59257e861410b",
+      "reason": "synthesized with espeak-ng (see LiveStopPhraseTest.kt); no human voice"
+    },
+    {
+      "path": "apps/android/app/src/test/resources/stop-phrase/mid.wav",
+      "sha256": "de6d95cacecbdc8bf0d85f6b73b931f94585db457edc61a72adbc084b9d8d5f1",
+      "reason": "synthesized with espeak-ng (see LiveStopPhraseTest.kt); no human voice"
+    }
+  ]
+}

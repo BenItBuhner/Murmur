@@ -5,7 +5,7 @@
  *   npx tsx eval/probe.ts _ [runs=2]
  */
 import { evalEnv, plan } from './budget'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { STT_BASE_PROMPT } from '../../../packages/text-engine/src/dictionary'
 import { wavPcm16 } from '../../../packages/text-engine/src/no-speech'
@@ -36,7 +36,8 @@ async function ask(model: string, wav: Uint8Array, prompt: string | null) {
   const body = await res.text()
   return { ms: Math.round(performance.now() - t), status: res.status, body }
 }
-const fx = resolve(import.meta.dirname, 'fixtures')
+// Real recordings are not committed: see eval/fixtures.ts (STT_FIXTURES_DIR, eval/fixtures-private).
+const fx = process.env.STT_FIXTURES_DIR ?? resolve(import.meta.dirname, 'fixtures-private')
 const cases = [
   { f: 'hallucination-2026-11-27.wav', from: 25.5, to: 48.9, carry: 'it would be nice to get a brief refresher on what we\'ve been trying to prioritize' },
   { f: 'instruction-leak-2026-11-27.wav', from: 206, to: 228, carry: 'Notably with performance as well, since that is also one of the primary factors' }
@@ -44,7 +45,7 @@ const cases = [
 const modelIds = [...new Set(Object.entries(vars).filter(([k]) => /STT.*MODEL/.test(k)).map(([, v]) => v).filter(Boolean))]
 plan(cases.length * modelIds.length * 3 * runs, `probe: ${cases.length} cases x ${modelIds.length} models x 3 prompts x ${runs} runs`)
 let md = `## Probe (${base ? 'upstream set' : 'NO upstream'}; ${models.join(', ')})\n\n`
-for (const c of cases) {
+for (const c of cases.filter((k) => existsSync(join(fx, k.f)))) {
   const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, c.f))))!.samples
   const clip = wavOf(pcm.subarray(Math.round(c.from * 16000), Math.round(c.to * 16000)))
   for (const model of modelIds)

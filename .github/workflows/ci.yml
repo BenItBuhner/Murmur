@@ -41,6 +41,19 @@ jobs:
       - run: node --test scripts/release.test.mjs
       - run: bash -n scripts/install.sh
 
+  no-audio:
+    name: No committed audio
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Recorded dictations are user data. Fails on audio files, base64-encoded audio and APK parts
+      # anywhere in the tree (allowlist: scripts/audio-allowlist.json, public-domain/synthesized only).
+      - run: node --test scripts/check-no-audio.test.mjs
+      - run: node scripts/check-no-audio.mjs
+
   engine-check:
     name: Text engine typecheck, lint, test
     runs-on: ubuntu-latest

@@ -1,63 +1,81 @@
 /**
- * What the speech model answers for the failing piece of each fixture, under each prompt the
- * desktop might send: the raw verbose answer (segments with avg_logprob, compression_ratio,
- * no_speech_prob), straight from the upstream, so a guard can be built on what it really gives.
- *   npx tsx eval/probe.ts _ [runs=2]
+ * Where the release time goes: the speech provider's latency by model and clip length, measured
+ * from the runner, plus the bare round trip to the provider (GET /models) and the formatting
+ * models on a short transcript. Each call is sequential so they never queue behind each other.
+ *
+ *   MURMUR_INFERENCE_STT_KEY=... MURMUR_INFERENCE_LLM_KEY=... npx tsx eval/probe.ts /tmp/stt-eval [n=8]
  */
-import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { STT_BASE_PROMPT } from '../../../packages/text-engine/src/dictionary'
-import { wavPcm16 } from '../../../packages/text-engine/src/no-speech'
 
-const runs = Number(process.argv[3] ?? 2)
-const raw = readFileSync(resolve(import.meta.dirname, '../wrangler.jsonc'), 'utf8')
-const vars = (JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1')) as { vars: Record<string, string> }).vars
-const base = String(vars.MURMUR_INFERENCE_STT_URL ?? '').replace(/\/+$/, '')
-const key = process.env.MURMUR_INFERENCE_STT_KEY ?? ''
-const models = Object.entries(vars).filter(([k]) => /STT.*MODEL/.test(k)).map(([k, v]) => `${k}=${v}`)
+const dir = resolve(process.argv[2] ?? '/tmp/stt-eval')
+const n = Number(process.argv[3] ?? 3)
+const base = 'https://infer.techlitnow.com/v1'
+const sttKey = process.env.MURMUR_INFERENCE_STT_KEY ?? ''
+const llmKey = process.env.MURMUR_INFERENCE_LLM_KEY ?? ''
+const q = (xs: number[], p: number) => { const s = [...xs].sort((a, b) => a - b); return Math.round(s[Math.min(s.length - 1, Math.floor(p * s.length))]) }
+const stat = (xs: number[]) => `p50 ${q(xs, 0.5)} · p90 ${q(xs, 0.9)} · min ${q(xs, 0)} ms`
 
-function wavOf(pcm: Int16Array): Uint8Array {
-  const out = new Uint8Array(44 + pcm.length * 2)
+function trim(wav: Uint8Array, sec: number): Uint8Array {
+  const bytes = Math.min(wav.length - 44, Math.round(sec * 32000))
+  const out = new Uint8Array(44 + bytes)
+  out.set(wav.subarray(0, 44 + bytes))
   const v = new DataView(out.buffer)
-  const tag = (o: number, t: string) => { for (let i = 0; i < 4; i++) out[o + i] = t.charCodeAt(i) }
-  tag(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); tag(8, 'WAVE'); tag(12, 'fmt ')
-  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true)
-  v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); tag(36, 'data'); v.setUint32(40, pcm.length * 2, true)
-  for (let i = 0; i < pcm.length; i++) v.setInt16(44 + i * 2, pcm[i], true)
+  v.setUint32(4, 36 + bytes, true)
+  v.setUint32(40, bytes, true)
   return out
 }
-async function ask(model: string, wav: Uint8Array, prompt: string | null) {
-  const f = new FormData()
-  f.append('file', new Blob([wav as BlobPart], { type: 'audio/wav' }), 'audio.wav')
-  f.append('model', model); f.append('response_format', 'verbose_json'); f.append('temperature', '0')
-  if (prompt) f.append('prompt', prompt)
+
+async function timed(f: () => Promise<Response>): Promise<{ ms: number; headers: Headers; ok: boolean; body: string; status: number }> {
   const t = performance.now()
-  const res = await fetch(`${base}/audio/transcriptions`, { method: 'POST', headers: { authorization: `Bearer ${key}` }, body: f })
-  const body = await res.text()
-  return { ms: Math.round(performance.now() - t), status: res.status, body }
+  const r = await f()
+  const body = await r.text()
+  return { ms: performance.now() - t, headers: r.headers, ok: r.ok, body, status: r.status }
 }
-// Real recordings are not committed: see eval/fixtures.ts (STT_FIXTURES_DIR, eval/fixtures-private).
-const fx = process.env.STT_FIXTURES_DIR ?? resolve(import.meta.dirname, 'fixtures-private')
-const cases = [
-  { f: 'hallucination-2026-11-27.wav', from: 25.5, to: 48.9, carry: 'it would be nice to get a brief refresher on what we\'ve been trying to prioritize' },
-  { f: 'instruction-leak-2026-11-27.wav', from: 206, to: 228, carry: 'Notably with performance as well, since that is also one of the primary factors' }
-]
-const modelIds = [...new Set(Object.entries(vars).filter(([k]) => /STT.*MODEL/.test(k)).map(([, v]) => v).filter(Boolean))]
-let md = `## Probe (${base ? 'upstream set' : 'NO upstream'}; ${models.join(', ')})\n\n`
-for (const c of cases.filter((k) => existsSync(join(fx, k.f)))) {
-  const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, c.f))))!.samples
-  const clip = wavOf(pcm.subarray(Math.round(c.from * 16000), Math.round(c.to * 16000)))
-  for (const model of modelIds)
-    for (const prompt of [null, STT_BASE_PROMPT, `${STT_BASE_PROMPT} ${c.carry}`])
-      for (let r = 0; r < runs; r++) {
-        const a = await ask(model, clip, prompt)
-        let summary = a.body.slice(0, 300)
-        try {
-          const j = JSON.parse(a.body) as { text?: string; segments?: { start: number; end: number; avg_logprob?: number; compression_ratio?: number; no_speech_prob?: number; text: string }[] }
-          summary = `${j.text}\n\n` + (j.segments ?? []).map((s) => `  - [${s.start?.toFixed(1)}-${s.end?.toFixed(1)}] lp=${s.avg_logprob?.toFixed(2)} cr=${s.compression_ratio?.toFixed(2)} ns=${s.no_speech_prob?.toFixed(2)} ${s.text}`).join('\n')
-        } catch {}
-        md += `### ${c.f} ${c.from}-${c.to}s · ${model} · prompt=${prompt ? JSON.stringify(prompt.slice(0, 50)) : 'none'} · run ${r} · ${a.status} ${a.ms} ms\n\n${summary}\n\n`
+
+const lines: string[] = ['## Latency probe', '']
+const rtt: number[] = []
+for (let i = 0; i < n; i++) rtt.push((await timed(() => fetch(`${base}/models`, { headers: { authorization: `Bearer ${sttKey}` } }))).ms)
+lines.push(`- GET /models (round trip to the provider): ${stat(rtt)}`)
+
+const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Array<{ file: string; kind: string }>
+const wav = new Uint8Array(readFileSync(join(dir, manifest.find((m) => m.kind === 'test-clean')!.file)))
+let printedHeaders = false
+for (const model of ['murmur-fast-transcribe', 'transcribe-1', 'murmur-bg-transcribe']) {
+  for (const sec of [1.5, 4, 10]) {
+    const clip = trim(wav, sec)
+    const ms: number[] = []
+    let fails = 0
+    for (let i = 0; i < n; i++) {
+      const f = new FormData()
+      f.append('file', new Blob([clip as BlobPart], { type: 'audio/wav' }), 'a.wav')
+      f.append('model', model)
+      f.append('temperature', '0')
+      f.append('response_format', model === 'murmur-bg-transcribe' ? 'json' : 'verbose_json')
+      const r = await timed(() => fetch(`${base}/audio/transcriptions`, { method: 'POST', headers: { authorization: `Bearer ${sttKey}` }, body: f }))
+      if (!r.ok) { if (!fails) lines.push(`  - ${model} error: HTTP ${r.status} after ${Math.round(r.ms)} ms: ${r.body.slice(0, 300)}`); fails++ }
+      else ms.push(r.ms)
+      if (!printedHeaders) {
+        printedHeaders = true
+        const h: string[] = []
+        r.headers.forEach((v, k) => { if (!/cookie|auth/i.test(k)) h.push(`${k}: ${v}`) })
+        lines.push(`- response headers (first call): ${h.join(' | ')}`)
       }
+    }
+    lines.push(`- ${model}, ${sec} s clip: ${ms.length ? stat(ms) : 'all failed'}${fails ? ` (${fails} failed)` : ''}`)
+  }
 }
-console.log(md)
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, md)
+const transcript = 'so I think we should ship the new onboarding flow on Monday and then check the numbers on Wednesday'
+for (const model of ['murmur-fast-format', 'murmur-bg-format', 'complete']) {
+  const ms: number[] = []
+  for (let i = 0; i < n; i++) {
+    const r = await timed(() => fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${llmKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, temperature: 0, max_tokens: 200, messages: [{ role: 'system', content: 'Fix punctuation. Reply with the text only.' }, { role: 'user', content: transcript }] })
+    }))
+    if (r.ok) ms.push(r.ms)
+  }
+  lines.push(`- format ${model} (20-word transcript): ${ms.length ? stat(ms) : 'all failed'}`)
+}
+console.log(lines.join('\n'))

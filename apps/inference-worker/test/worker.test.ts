@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handle, type Env } from '../src/index'
 import { resetJwksCache, verifyClerkToken } from '../src/clerk'
+import { resetModelHealth } from '../../../packages/backend/convex/lib/upstream'
 import { GRANT_TTL_MS, grantFor, pendingUsage, queueUsage, resetState, setGrantCache, type Grant } from '../src/state'
 
 const ISSUER = 'https://clerk.example.test'
@@ -97,6 +98,7 @@ beforeEach(() => {
   waits = []
   grant = PRO
   resetState()
+  resetModelHealth()
   setGrantCache(null)
   resetJwksCache()
   vi.stubGlobal('fetch', fetcher)
@@ -414,5 +416,32 @@ describe('Ephemeris agent messages', () => {
     const res = await handle(req(auth), agentEnv, ctx, anthropic as typeof fetch)
     expect(res.status).toBe(429)
     expect(calls.some((c) => c.url.includes('anthropic'))).toBe(false)
+  })
+})
+
+describe('release speech model that is down', () => {
+  it('asks the hedge pool first, with no wait, once the fast model failed', async () => {
+    const e: Env = { ...env, MURMUR_INFERENCE_STT_FAST_MODEL: 'fast-x', MURMUR_INFERENCE_STT_HEDGE_MODEL: 'riva-x', MURMUR_INFERENCE_STT_RELEASE_FAST: 'on' }
+    const models: string[] = []
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input)
+      if (url === 'https://stt.example.test/v1/audio/transcriptions') {
+        const model = String((init?.body as FormData).get('model'))
+        models.push(model)
+        if (model === 'fast-x') return json({ error: { message: "All audio routes failed for 'fast-x'." } }, 503)
+        return json({ text: 'hello there world', duration: 2 })
+      }
+      return fetcher(input, init)
+    }) as typeof fetch)
+    const auth = `Bearer ${await token({})}`
+    const first = await handle(await sttRequest(auth), e, ctx)
+    expect(first.status).toBe(200)
+    expect(models.filter((m) => m === 'fast-x').length).toBeGreaterThanOrEqual(1)
+    models.length = 0
+    const t = Date.now()
+    const second = await handle(await sttRequest(auth), e, ctx)
+    expect(second.status).toBe(200)
+    expect(models).toEqual(['riva-x'])
+    expect(Date.now() - t).toBeLessThan(400)
   })
 })

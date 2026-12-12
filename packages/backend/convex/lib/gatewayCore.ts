@@ -64,6 +64,8 @@ import {
   callUpstream,
   failoverWorthwhile,
   hedgeAfterMs,
+  modelDown,
+  noteModelOutcome,
   llmHedgeAfterMs,
   hedged,
   readUpstreamBudgets,
@@ -365,16 +367,27 @@ export async function handleTranscriptions(
       : normalStt
   let altResult: UpstreamOutcome | undefined
   let primaryResult: UpstreamOutcome | undefined
+  // A release model that just failed is skipped: its hedge goes first, with no wait on the dead one.
+  const skipPrimary = tier === 'release' && !!altStt && altStt !== choice.model && modelDown(choice.model)
+  if (skipPrimary) console.warn(`[gateway] stt release model "${choice.model}" failed recently; asking ${altStt} first`)
+  const askPrimary = async () => (primaryResult = await transcribe(choice.model))
+  const askAlt = altStt && altStt !== choice.model ? async () => (altResult = await transcribe(altStt)) : null
+  // Skipped, the down model is still the failover when the hedge pool fails too.
   const first = await hedged(
-    async () => (primaryResult = await transcribe(choice.model)),
-    altStt && altStt !== choice.model ? async () => (altResult = await transcribe(altStt)) : null,
-    tier === 'release' ? sttHedgeMs : FAILOVER_ONLY_MS,
+    skipPrimary ? askAlt! : askPrimary,
+    skipPrimary ? askPrimary : askAlt,
+    skipPrimary ? FAILOVER_ONLY_MS : tier === 'release' ? sttHedgeMs : FAILOVER_ONLY_MS,
     (a) => a.kind === 'response' && a.res.ok,
     (a) =>
       a.kind !== 'response' ||
       failoverWorthwhile(a.res.status) ||
       upstreamRejectedModel(a.res.status, a.text, choice.model)
   )
+  if (tier === 'release') {
+    noteModelOutcome(choice.model, primaryResult)
+    if (altStt) noteModelOutcome(altStt, altResult)
+  }
+  if (skipPrimary) first.winner = first.winner === 'primary' ? 'alternate' : 'primary'
   let attempt = first.value
   // The fast model is one the provider does not serve: that is the same story whether the
   // failover or the repeat below reached the normal model, and the answer says so.

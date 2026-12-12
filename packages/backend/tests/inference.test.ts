@@ -25,6 +25,7 @@ import {
   wavInfo
 } from '../convex/lib/inference'
 import { MAX_CLIP_SECONDS, PLANS, TRIAL_MS, usagePeriod } from '../convex/lib/plans'
+import { resetModelHealth } from '../convex/lib/upstream'
 import {
   FAST_ENV,
   FAST_MODEL,
@@ -39,6 +40,9 @@ import {
   stubEnv,
   stubFetch
 } from './helpers'
+
+// The gateway remembers release models that just failed; each test starts with none.
+beforeEach(() => resetModelHealth())
 
 afterEach(() => {
   vi.unstubAllEnvs()
@@ -775,6 +779,7 @@ describe('speed modes on /v1/audio/transcriptions', () => {
     // it fails too, the fast model's error is the answer.
     upstream = new Response('slow down', { status: 429 })
     expect((await asAda.fetch('/v1/audio/transcriptions', await sttRequest(makeWav(1), { speed: 'fast' }))).status).toBe(503)
+    resetModelHealth() // each case below starts with the fast model not yet marked down
     upstream = new Response('boom', { status: 500 })
     const down = await asAda.fetch('/v1/audio/transcriptions', await sttRequest(makeWav(1), { speed: 'fast' }))
     expect(down.status).toBe(502)
@@ -787,6 +792,7 @@ describe('speed modes on /v1/audio/transcriptions', () => {
     ])
     for (const status of [param, down]) expect(status.headers.get(SPEED_HEADER)).toBeNull()
     // The fast model failing while the normal one answers: the normal model's text, billed once.
+    resetModelHealth()
     const masked = stubFetch((_url, init) =>
       (init.body as FormData).get('model') === FAST_MODEL ? new Response('slow down', { status: 429 }) : jsonResponse({ text: 'from the normal model' })
     )
@@ -804,6 +810,7 @@ describe('speed modes on /v1/audio/transcriptions', () => {
     expect((await asAda.query(api.inference.status, {})).usage.sttRequests).toBe(1)
 
     // When the normal model fails too, its error is the answer.
+    resetModelHealth()
     const second = stubFetch((_url, init) =>
       (init.body as FormData).get('model') === FAST_MODEL ? modelNotFound(FAST_MODEL) : new Response('boom', { status: 500 })
     )

@@ -337,38 +337,3 @@ export async function hedged<T>(
   if (winner) return { value: winner.v, hedged: true, winner: winner.w }
   return { value: await first, hedged: true, winner: 'primary' }
 }
-
-// ---- routes known to be down --------------------------------------------------------------------
-
-/**
- * How long a release model that answered "all routes failed" (5xx) or a rate limit (429) is
- * skipped. Dec 12 2026: the proxy's Groq-backed speech aliases answered every call with a 503
- * after 1.3-4.6 s, so each release waited out the 0.5 s hedge before the backup pool was even
- * asked. While a model is down its hedge model goes first; after this window one release tries
- * it again.
- */
-export const MODEL_DOWN_MS = 120_000
-
-const downUntil = new Map<string, number>()
-
-/** Whether `model` failed recently enough to be skipped (per isolate; resets on cold start). */
-export function modelDown(model: string, now = Date.now()): boolean {
-  const until = downUntil.get(model)
-  if (until === undefined) return false
-  if (until > now) return true
-  downUntil.delete(model)
-  return false
-}
-
-/** Records the outcome of a call to `model`: a 5xx or 429 marks it down, a success clears it. */
-export function noteModelOutcome(model: string, outcome: UpstreamOutcome | undefined, now = Date.now()): void {
-  if (!outcome || outcome.kind !== 'response') return
-  const s = outcome.res.status
-  if (outcome.res.ok) downUntil.delete(model)
-  else if (s === 429 || s >= 500) downUntil.set(model, now + MODEL_DOWN_MS)
-}
-
-/** Tests only. */
-export function resetModelHealth(): void {
-  downUntil.clear()
-}

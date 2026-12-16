@@ -160,7 +160,7 @@ export class OpenAiCompatibleStt implements SttProvider {
           throw errorFromResponse(res.status, body)
         }
       }
-      if (!res.ok) throw errorFromResponse(res.status, await res.text())
+      if (!res.ok) throw errorFromResponse(res.status, await res.text(), res.headers)
       const contentType = res.headers.get('content-type') ?? ''
       let text = ''
       let json: VerboseJson | undefined
@@ -276,7 +276,7 @@ export async function dictateRelease(
       releaseUnsupported.add(base)
       return null
     }
-    if (!res.ok) throw errorFromResponse(res.status, await res.text())
+    if (!res.ok) throw errorFromResponse(res.status, await res.text(), res.headers)
     const body = (await res.json()) as {
       stt?: VerboseJson
       transcript?: string

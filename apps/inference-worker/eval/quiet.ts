@@ -3,6 +3,7 @@
  * -32 dB and through a 1 kHz low-pass, on each upstream speech model and the gateway's two tiers.
  * Deleted words per 100 is the number to watch.  npx tsx eval/quiet.ts /tmp/stt-eval [runs=2]
  */
+import { evalEnv, plan } from './budget'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { handleTranscriptions, type GatewayHooks } from '../../../packages/backend/convex/lib/gatewayCore'
@@ -12,9 +13,7 @@ import { align } from './score'
 
 const dir = resolve(process.argv[2] ?? '/tmp/stt-eval')
 const runs = Number(process.argv[3] ?? 2)
-const raw = readFileSync(resolve(import.meta.dirname, '../wrangler.jsonc'), 'utf8')
-const vars = (JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1')) as { vars: Record<string, string> }).vars
-const env: Record<string, string> = { ...vars, MURMUR_INFERENCE_STT_KEY: process.env.MURMUR_INFERENCE_STT_KEY ?? '', MURMUR_INFERENCE_LLM_KEY: process.env.MURMUR_INFERENCE_LLM_KEY ?? '' }
+const env = evalEnv()
 const hooks = {
   env,
   access: async () => 'active',
@@ -70,6 +69,7 @@ const tot = new Map<string, { n: number; d: number; e: number; fail: number }>()
 const roles = new Map<string, number>()
 const worst: string[] = []
 const jobs = clips.flatMap((c) => Object.keys(variants).flatMap((v) => Object.keys(arms).flatMap((a) => Array.from({ length: runs }, () => ({ c, v, a })))))
+plan(jobs.reduce((n, j) => n + (j.a.startsWith('gateway') ? 2 : 1), 0), `quiet: ${clips.length} clips x ${Object.keys(variants).length} levels x ${Object.keys(arms).length} arms x ${runs} runs`)
 const q = [...jobs]
 await Promise.all(Array.from({ length: 4 }, async () => {
   for (let j = q.shift(); j; j = q.shift()) {

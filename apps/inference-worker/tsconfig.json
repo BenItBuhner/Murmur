@@ -15,5 +15,7 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
+  // These two read audio fixtures and the eval scripts with Node APIs; the Worker has no Node types.
+  "exclude": ["test/eval-budget.test.ts", "test/timeline-noise.test.ts"]
 }

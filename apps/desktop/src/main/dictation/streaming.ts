@@ -43,6 +43,42 @@ export interface TailSpeculation<T> {
 export const MAX_PIECES_IN_FLIGHT = 4
 /** A piece that fails is sent once more before the dictation falls back to slower paths. */
 export const PIECE_RETRIES = 1
+/**
+ * Pieces sent again per dictation, retries while speaking and resends at release together. Dec 1
+ * 2026: every resend is another request on the speech provider's daily allowance (Groq's free tier
+ * is 100 a day per model from Dec 14), so a bad network cannot multiply a dictation's requests.
+ */
+export const MAX_PIECE_RESENDS = 3
+/** A retry waits a random 300-800 ms, so pieces that failed together do not come back together. */
+export const PIECE_RETRY_MIN_MS = 300
+export const PIECE_RETRY_MAX_MS = 800
+/** A Retry-After longer than this is not waited out while speaking; the release resend decides. */
+export const MAX_RETRY_AFTER_MS = 5_000
+
+/** What is left of a dictation's piece resends (MAX_PIECE_RESENDS). */
+export interface ResendBudget {
+  left: number
+}
+export const resendBudget = (n = MAX_PIECE_RESENDS): ResendBudget => ({ left: n })
+export function takeResend(b: ResendBudget): boolean {
+  if (b.left <= 0) return false
+  b.left--
+  return true
+}
+
+/**
+ * How long to wait before sending a failed piece again, or null when it must not be: a 4xx (a
+ * 429 included) is the server saying no, and asking again at once only spends more of the quota.
+ * A Retry-After is honoured (and over MAX_RETRY_AFTER_MS means not now).
+ */
+export function pieceRetryDelay(err: unknown, random: () => number = Math.random): number | null {
+  const e = err as { status?: number; retryAfterMs?: number } | null
+  if (typeof e?.status === 'number' && e.status >= 400 && e.status < 500) return null
+  const jitter = PIECE_RETRY_MIN_MS + random() * (PIECE_RETRY_MAX_MS - PIECE_RETRY_MIN_MS)
+  const after = e?.retryAfterMs
+  if (typeof after === 'number') return after > MAX_RETRY_AFTER_MS ? null : Math.max(jitter, after)
+  return jitter
+}
 
 /** Runs at most `max` tasks at a time, in the order they were queued. */
 export function limiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
@@ -105,20 +141,28 @@ export class ChunkStreamer<T = never> {
     private readonly floorDb: number,
     private readonly plan: ChunkPlan = DEFAULT_CHUNK_PLAN,
     private readonly speculate?: TailSpeculator<T>,
-    maxPiecesInFlight = MAX_PIECES_IN_FLIGHT
+    maxPiecesInFlight = MAX_PIECES_IN_FLIGHT,
+    /** Shared with the release's resends, so both stay inside MAX_PIECE_RESENDS. */
+    readonly resends: ResendBudget = resendBudget()
   ) {
     this.nextCheck = Math.floor(plan.minSec * sampleRate)
     this.limit = limiter(maxPiecesInFlight)
   }
 
-  /** One piece: queued behind the others in flight, and sent once more if it fails. */
+  /**
+   * One piece: queued behind the others in flight, and sent once more if it fails, after a short
+   * random wait, unless the server refused it (4xx, 429) or the dictation's resends are used up.
+   */
   private send(piece: Int16Array, index: number): Promise<string> {
     this.inFlight++
     this.maxInFlight = Math.max(this.maxInFlight, this.inFlight)
     const attempt = (left: number): Promise<string> =>
-      this.limit(() => this.transcribe(piece, index)).catch((err) =>
-        left > 0 ? attempt(left - 1) : Promise.reject(err)
-      )
+      this.limit(() => this.transcribe(piece, index)).catch(async (err) => {
+        const wait = left > 0 ? pieceRetryDelay(err) : null
+        if (wait === null || !takeResend(this.resends)) throw err
+        await new Promise((r) => setTimeout(r, wait))
+        return attempt(left - 1)
+      })
     const p = attempt(PIECE_RETRIES)
     void p.then(
       () => this.inFlight--,

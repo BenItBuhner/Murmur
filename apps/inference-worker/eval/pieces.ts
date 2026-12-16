@@ -5,6 +5,7 @@
  * the pieces are joined with joinPieces. WER is scored after each stage, so a stage that loses words
  * shows up on its own.  npx tsx eval/pieces.ts /tmp/stt-eval [runs=2]
  */
+import { evalEnv, plan } from './budget'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { handleFormat, handleTranscriptions, type GatewayHooks } from '../../../packages/backend/convex/lib/gatewayCore'
@@ -29,9 +30,7 @@ function wavOf(parts: Int16Array[]): Uint8Array {
 
 const dir = resolve(process.argv[2] ?? '/tmp/stt-eval')
 const runs = Number(process.argv[3] ?? 2)
-const raw = readFileSync(resolve(import.meta.dirname, '../wrangler.jsonc'), 'utf8')
-const vars = (JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1')) as { vars: Record<string, string> }).vars
-const env: Record<string, string> = { ...vars, MURMUR_INFERENCE_STT_KEY: process.env.MURMUR_INFERENCE_STT_KEY ?? '', MURMUR_INFERENCE_LLM_KEY: process.env.MURMUR_INFERENCE_LLM_KEY ?? '' }
+const env = evalEnv()
 const identity = { subject: 'stt-eval' }
 const hooks = {
   env,
@@ -74,6 +73,8 @@ const stages = ['pieces raw', 'pieces raw joined', 'pieces formatted', 'formatte
 const tot: Record<string, { e: number; n: number; d: number }> = Object.fromEntries(stages.map((s) => [s, { e: 0, n: 0, d: 0 }]))
 const worst: string[] = []
 const add = (s: string, ref: string, hyp: string) => { const a = align(ref, hyp); tot[s].e += a.errors; tot[s].n += a.refWords; tot[s].d += a.deletions; return a }
+// Per group and run: 3 pieces and the whole take; the two releases can be hedged.
+plan(groups.length * runs * 6, `pieces: ${groups.length} dictations x ${runs} runs`)
 await Promise.all(groups.map(async (g, gi) => {
   for (let r = 0; r < runs; r++) {
     const ref = g.map((c) => c.ref).join(' ')

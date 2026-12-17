@@ -55,3 +55,4 @@ jobs:
         with:
           name: stt-eval-${{ github.sha }}
           path: /tmp/stt-eval/re*-*
+          retention-days: 1

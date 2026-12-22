@@ -1,6 +1,6 @@
 import { handleTranscriptions, type GatewayHooks } from '../../../packages/backend/convex/lib/gatewayCore'
 import { gatewayError, MURMUR_MODELS, type GatewayIdentity } from '../../../packages/backend/convex/lib/inference'
-import { audioStats, readWav, scorePiece } from '../../../packages/backend/convex/lib/timelineAudio'
+import { audioStats, readWav, scorePiece, steadyNoise } from '../../../packages/backend/convex/lib/timelineAudio'
 import { isBypass, type ConvexLink } from './state'
 
 /** A wav this large is not an all-day piece. */
@@ -69,6 +69,37 @@ async function workerPost(link: ConvexLink, path: string, body: unknown): Promis
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
 
+export const TIMELINE_PIECES_PER_HOUR = 60
+
+export interface TimelineLimit {
+  /** Counts one transcribed piece for the account this hour; false when it is over the limit. */
+  take(clerkId: string): Promise<boolean>
+}
+
+/**
+ * Hourly per-account counter in KV. KV is eventually consistent, so a burst can pass a few over;
+ * that is fine for a cost guard. A KV error lets the piece through rather than losing it.
+ */
+export function kvTimelineLimit(
+  kv: { get(key: string): Promise<string | null>; put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> },
+  perHour = TIMELINE_PIECES_PER_HOUR,
+  now: () => number = Date.now
+): TimelineLimit {
+  return {
+    async take(clerkId) {
+      try {
+        const key = `tl-hour:${clerkId}:${Math.floor(now() / 3600e3)}`
+        const n = Number((await kv.get(key)) ?? 0) || 0
+        if (n >= perHour) return false
+        await kv.put(key, String(n + 1), { expirationTtl: 2 * 3600 })
+        return true
+      } catch {
+        return true
+      }
+    }
+  }
+}
+
 /**
  * POST /v1/timeline/audio. Clerk, then the cached grant (inside transcription), then the wav goes
  * to the home lab. If that store is down the transcript is still saved and the answer is 200.
@@ -78,7 +109,8 @@ export async function handleTimelineAudio(
   store: TimelineStore | null,
   link: ConvexLink,
   hooks: GatewayHooks,
-  identity: GatewayIdentity | null
+  identity: GatewayIdentity | null,
+  limit?: TimelineLimit | null
 ): Promise<Response> {
   if (!identity) return gatewayError(401, 'unauthorized', 'Sign in to record all day')
   const url = new URL(request.url)
@@ -110,6 +142,12 @@ export async function handleTimelineAudio(
   const stats = audioStats(wav.pcm, wav.rate)
   const seconds = wav.pcm.length / wav.rate
   if (stats.speechRatio < 0.02) return json({ skipped: true, ...stats, audioStored: false })
+  // Steady hum or hiss over the speech line: no words in it (timelineAudio.steadyNoise).
+  const noise = steadyNoise(wav.pcm, wav.rate)
+  if (noise.flat) return json({ skipped: true, noise: true, ...stats, rangeDb: noise.rangeDb, audioStored: false })
+  // At most TIMELINE_PIECES_PER_HOUR transcribed pieces per account an hour (USAGE_KV). The client
+  // keeps the audio; a careful transcript can still be asked for later.
+  if (limit && !(await limit.take(identity.subject))) return json({ skipped: true, throttled: true, ...stats, audioStored: false })
   const sttUrl = new URL(request.url)
   sttUrl.search = new URLSearchParams({ model: MURMUR_MODELS.stt }).toString()
   const transcribed = await handleTranscriptions(

@@ -81,6 +81,9 @@ export class SttError extends Error {
     this.name = 'SttError'
   }
 
+  /** How long the server asked to wait before trying again (Retry-After), when it said. */
+  retryAfterMs?: number
+
   /** Errors worth retrying with a fallback model. */
   get retryable(): boolean {
     return (
@@ -153,9 +156,9 @@ export function parseErrorBody(body: string): {
 }
 
 /** Build the error for a non-2xx response from an OpenAI-style server. */
-export function errorFromResponse(status: number, body: string): SttError {
+export function errorFromResponse(status: number, body: string, headers?: Headers): SttError {
   const { message, suggestedModels, code, limit, service } = parseErrorBody(body)
-  return new SttError(
+  const err = new SttError(
     message || `HTTP ${status}`,
     classifyStatus(status, message),
     status,
@@ -164,6 +167,18 @@ export function errorFromResponse(status: number, body: string): SttError {
     limit,
     service
   )
+  const after = parseRetryAfter(headers?.get('retry-after') ?? null)
+  if (after !== undefined) err.retryAfterMs = after
+  return err
+}
+
+/** Retry-After as milliseconds: seconds, or an HTTP date. Undefined when absent or unreadable. */
+export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
+  if (!value?.trim()) return undefined
+  const secs = Number(value.trim())
+  if (Number.isFinite(secs)) return Math.max(0, Math.round(secs * 1000))
+  const at = Date.parse(value)
+  return Number.isFinite(at) ? Math.max(0, at - now) : undefined
 }
 
 export function classifyStatus(status: number, message: string): SttErrorKind {

@@ -3,18 +3,30 @@ name: Transcription eval
 # The transcription eval (apps/inference-worker/eval/run.ts) through the Worker's own handlers
 # against the production speech and formatting providers, with the Worker's provider keys. Never
 # on pull requests or main: run it by hand (workflow_dispatch) or push to a branch named eval/**.
+#
+# Budget (eval/budget.ts): Dec 1 2026 four runs sent ~37,000 audio requests through Groq-first
+# aliases, and Groq's free tier is 100 requests a day per model from Dec 14. Every run, pushes
+# included, is capped at max_requests audio requests (refuses to start over it, stops at it), runs
+# one request at a time, and uses non-Groq-first aliases unless allow_groq is ticked.
 on:
   workflow_dispatch:
     inputs:
       runs:
         description: Runs per clip per arm
-        default: '5'
+        default: '1'
       arms:
         description: Comma-separated arm prefixes (empty = all)
         default: ''
       script:
         description: Eval script (run = clips, pieces = streamed long dictations)
         default: 'run'
+      allow_groq:
+        description: Allow Groq-first aliases (murmur-fast-transcribe, transcribe-1); off by default
+        type: boolean
+        default: false
+      max_requests:
+        description: Hard cap on audio requests for this run (STT_EVAL_MAX_UPSTREAM_REQUESTS)
+        default: '150'
   push:
     branches: ['eval/**']
     paths: ['apps/inference-worker/eval/**', 'packages/backend/convex/lib/**', 'packages/text-engine/src/**', 'apps/inference-worker/wrangler.jsonc', '.github/workflows/stt-eval.yml']
@@ -49,7 +61,12 @@ jobs:
           MURMUR_INFERENCE_STT_KEY: ${{ secrets.MURMUR_INFERENCE_STT_KEY }}
           MURMUR_INFERENCE_LLM_KEY: ${{ secrets.MURMUR_INFERENCE_LLM_KEY }}
           STT_EVAL_ARMS: ${{ inputs.arms }}
-        run: npx -y tsx@4.19.2 eval/${{ inputs.script || 'run' }}.ts /tmp/stt-eval ${{ inputs.runs || '5' }} ${{ github.sha }} 2>&1 | grep -v '^\[gateway\]'
+          STT_EVAL_ALLOW_GROQ: ${{ inputs.allow_groq && 'true' || 'false' }}
+          STT_EVAL_MAX_UPSTREAM_REQUESTS: ${{ inputs.max_requests || '150' }}
+          STT_EVAL_CONCURRENCY: '1'
+        run: |
+          set -o pipefail
+          npx -y tsx@4.19.2 eval/${{ inputs.script || 'run' }}.ts /tmp/stt-eval ${{ inputs.runs || '1' }} ${{ github.sha }} 2>&1 | grep -v '^\[gateway\]'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

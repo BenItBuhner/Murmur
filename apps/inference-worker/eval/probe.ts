@@ -4,14 +4,14 @@
  * no_speech_prob), straight from the upstream, so a guard can be built on what it really gives.
  *   npx tsx eval/probe.ts _ [runs=2]
  */
+import { evalEnv, plan } from './budget'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { STT_BASE_PROMPT } from '../../../packages/text-engine/src/dictionary'
 import { wavPcm16 } from '../../../packages/text-engine/src/no-speech'
 
 const runs = Number(process.argv[3] ?? 2)
-const raw = readFileSync(resolve(import.meta.dirname, '../wrangler.jsonc'), 'utf8')
-const vars = (JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1')) as { vars: Record<string, string> }).vars
+const vars = evalEnv()
 const base = String(vars.MURMUR_INFERENCE_STT_URL ?? '').replace(/\/+$/, '')
 const key = process.env.MURMUR_INFERENCE_STT_KEY ?? ''
 const models = Object.entries(vars).filter(([k]) => /STT.*MODEL/.test(k)).map(([k, v]) => `${k}=${v}`)
@@ -43,6 +43,7 @@ const cases = [
   { f: 'instruction-leak-2026-11-27.wav', from: 206, to: 228, carry: 'Notably with performance as well, since that is also one of the primary factors' }
 ]
 const modelIds = [...new Set(Object.entries(vars).filter(([k]) => /STT.*MODEL/.test(k)).map(([, v]) => v).filter(Boolean))]
+plan(cases.length * modelIds.length * 3 * runs, `probe: ${cases.length} cases x ${modelIds.length} models x 3 prompts x ${runs} runs`)
 let md = `## Probe (${base ? 'upstream set' : 'NO upstream'}; ${models.join(', ')})\n\n`
 for (const c of cases.filter((k) => existsSync(join(fx, k.f)))) {
   const pcm = wavPcm16(new Uint8Array(readFileSync(join(fx, c.f))))!.samples

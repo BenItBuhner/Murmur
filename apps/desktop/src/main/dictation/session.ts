@@ -73,7 +73,9 @@ import {
   LONG_FORMAT_WORDS,
   formatGroups,
   limiter,
+  takeResend,
   transcribeInPieces,
+  type ResendBudget,
   type TailSpeculation
 } from './streaming'
 import { dictateRelease, prewarmGateway } from '@core/stt/openai-compatible'
@@ -120,6 +122,8 @@ interface StreamedPrefix {
   /** Each piece's own text, and where its audio sits in the recording, to resend it alone. */
   pieces?: Promise<string>[]
   ranges?: Array<[number, number]>
+  /** The dictation's piece resends left (streamed retries already took theirs). */
+  resends?: ResendBudget
   /** A speculation on the stretch after the pieces; the rest of the audio starts at its samples. */
   spec?: TailSpeculation<TailSpec>
   /**
@@ -828,7 +832,7 @@ export class DictationController extends EventEmitter {
     for (const f of formats) f.catch(() => undefined)
     // The last pieces are laid out too if their answer can still beat the tail's; never waited for.
     layout?.flush()
-    return { ...stream.finish(), formats, spec, layout }
+    return { ...stream.finish(), resends: stream.resends, formats, spec, layout }
   }
 
   private clearTimers(session: ActiveSession): void {
@@ -881,7 +885,9 @@ export class DictationController extends EventEmitter {
         `session ${job.id.slice(0, 8)} failed${limit ? ` on plan limit ${limit.limit}` : ''}${service ? ` (Murmur ${service.service} service unavailable: ${service.reason})` : ''}: ${error}`
       )
       this.recordFailure(job, raw, app, timings, resolved, error)
-      const shown = convexOnly ? 'Kept on this device. It will sync when the account service is back.' : error
+      const shown = convexOnly
+        ? 'Kept on this device. It will sync when the account service is back.'
+        : error
       this.showError(shown, job.recording ? job.id : undefined, limit, service)
       return { ok: false, error: shown, recorded: true }
     }
@@ -1646,15 +1652,27 @@ export class DictationController extends EventEmitter {
     const deadline = new Promise<typeof PENDING>((r) => setTimeout(() => r(PENDING), grace))
     const resend = limiter(MAX_RESENDS_IN_FLIGHT)
     let resent = 0
+    const budget = streamed.resends
     const texts = await Promise.all(
       pieces.map(async (piece, i) => {
-        const first = await Promise.race([piece.catch(() => null), deadline])
+        let failure: unknown = null
+        const first = await Promise.race([piece.catch((err) => ((failure = err), null)), deadline])
         if (typeof first === 'string') return first
-        resent++
         const [from, to] = ranges[i]
         const clip = pcm.subarray(Math.max(0, from), Math.min(pcm.length, to))
         const a = analyze(clip, { sampleRate: SAMPLE_RATE, thresholdDb: threshold })
         if (!a.hasSpeech) return ''
+        // The dictation's resends are used up: wait for a piece still out, or fail (the caller
+        // then takes its slower path) rather than asking the provider again and again.
+        if (budget && !takeResend(budget)) {
+          if (first === PENDING) return within(piece, left() + 10_000)
+          throw failure ?? new Error('piece failed')
+        }
+        resent++
+        // The server asked for a pause (Retry-After): honour it while the release has time.
+        const after = (failure as { retryAfterMs?: number } | null)?.retryAfterMs
+        if (typeof after === 'number' && after > 0)
+          await new Promise((r) => setTimeout(r, Math.min(after, Math.max(0, left() - 1_000))))
         const again = resend(() => run(clip, a.lastVoicedMs / 1000)).then((r) => r.text.trim())
         // The original may still answer first; a failure of one is fine while the other can win.
         if (first === PENDING) return within(firstOf([piece, again]), left() + 10_000)

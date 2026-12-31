@@ -2,6 +2,7 @@ package app.murmur.android.dictation
 
 import app.murmur.android.stt.adaptiveThreshold
 import app.murmur.android.stt.rmsDb
+import app.murmur.android.stt.SttException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -32,6 +33,46 @@ private const val FRAME_MS = 20
 const val MAX_PIECES_IN_FLIGHT = 4
 /** A piece that fails is sent once more before the dictation falls back to slower paths. */
 const val PIECE_RETRIES = 1
+/**
+ * Pieces sent again per dictation, retries while speaking and resends at release together
+ * (desktop: MAX_PIECE_RESENDS). Every resend spends the speech provider's daily allowance.
+ */
+const val MAX_PIECE_RESENDS = 3
+/** A retry waits a random 300-800 ms, so pieces that failed together do not come back together. */
+const val PIECE_RETRY_MIN_MS = 300L
+const val PIECE_RETRY_MAX_MS = 800L
+/** A Retry-After longer than this is not waited out while speaking; the release resend decides. */
+const val MAX_RETRY_AFTER_MS = 5_000L
+/** A piece with less voiced audio than this has no words in it and is not sent (desktop: analyze minSpeechMs). */
+const val MIN_PIECE_SPEECH_MS = 200
+
+/** What is left of a dictation's piece resends. */
+class ResendBudget(start: Int = MAX_PIECE_RESENDS) {
+    private val left = java.util.concurrent.atomic.AtomicInteger(start)
+    fun take(): Boolean = left.getAndUpdate { if (it > 0) it - 1 else it } > 0
+    val remaining: Int get() = left.get()
+}
+
+/**
+ * How long to wait before sending a failed piece again, or null when it must not be: a 4xx (a 429
+ * included) is the server saying no. A Retry-After is honoured; over MAX_RETRY_AFTER_MS means not now.
+ */
+fun pieceRetryDelay(err: Throwable, random: () -> Double = { Math.random() }): Long? {
+    val e = err as? SttException
+    val status = e?.status
+    if (status != null && status in 400..499) return null
+    val jitter = PIECE_RETRY_MIN_MS + (random() * (PIECE_RETRY_MAX_MS - PIECE_RETRY_MIN_MS)).toLong()
+    val after = e?.retryAfterMs ?: return jitter
+    return if (after > MAX_RETRY_AFTER_MS) null else maxOf(jitter, after)
+}
+
+/** Voiced time in a piece: 20 ms frames at or over the threshold. */
+fun voicedMs(pcm: ShortArray, sampleRate: Int, thresholdDb: Double): Int {
+    val frameLen = maxOf(1, sampleRate * 20 / 1000)
+    var n = 0
+    for (f in 0 until pcm.size / frameLen) if (rmsDb(pcm, f * frameLen, (f + 1) * frameLen) >= thresholdDb) n++
+    return n * 20
+}
 /** Clips longer than this are transcribed in pieces, never as one request (the gateway caps a clip at 600 s). */
 const val LONG_CLIP_SEC = 240.0
 
@@ -152,11 +193,16 @@ class ChunkStreamer(
      */
     private val onSpec: ((pieces: Int, text: Deferred<String>) -> Unit)? = null,
     maxPiecesInFlight: Int = MAX_PIECES_IN_FLIGHT,
+    /** Shared with the release's resends, so both stay inside MAX_PIECE_RESENDS. */
+    val resends: ResendBudget = ResendBudget(),
     private val transcribe: suspend (pcm: ShortArray, index: Int) -> String
 ) {
     private val gate = Semaphore(maxPiecesInFlight)
 
-    /** One piece: queued behind the others in flight, and sent once more if it fails. */
+    /**
+     * One piece: queued behind the others in flight, and sent once more if it fails, after a short
+     * random wait, unless the server refused it (4xx, 429) or the dictation's resends are used up.
+     */
     private suspend fun send(piece: ShortArray, index: Int): String {
         var left = PIECE_RETRIES
         while (true) {
@@ -165,7 +211,9 @@ class ChunkStreamer(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (left-- <= 0) throw e
+                val wait = if (left-- > 0) pieceRetryDelay(e) else null
+                if (wait == null || !resends.take()) throw e
+                kotlinx.coroutines.delay(wait)
             }
         }
     }
@@ -245,7 +293,7 @@ class ChunkStreamer(
         closed = true
         val all = ArrayList(pieces)
         val spec = specText
-        return Streamed(committed - overlap, spec?.let { committed + specRestFrom }, spec, all, ArrayList(ranges)) { all.awaitAll() }
+        return Streamed(committed - overlap, spec?.let { committed + specRestFrom }, spec, all, ArrayList(ranges), resends) { all.awaitAll() }
     }
 }
 
@@ -258,6 +306,8 @@ class Streamed(
     /** Each piece's own text, and where its audio sits in the recording, to resend it alone. */
     val pieces: List<Deferred<String>> = emptyList(),
     val ranges: List<Pair<Int, Int>> = emptyList(),
+    /** The dictation's piece resends left (streamed retries already took theirs). */
+    val resends: ResendBudget? = null,
     val texts: suspend () -> List<String>
 )
 

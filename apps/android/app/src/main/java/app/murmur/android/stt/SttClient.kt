@@ -36,6 +36,9 @@ class SttException(
     /** A Murmur instance whose provider is down (`provider_unavailable`), when that is what happened. */
     val service: ServiceNotice? = null
 ) : Exception(message) {
+    /** How long the server asked to wait before trying again (Retry-After), when it said. */
+    var retryAfterMs: Long? = null
+
     /** The plan limit behind this error, or null for anything else (including a plain rate limit). */
     val planLimit: LimitNotice? get() = limit?.takeIf { it.isPlanLimit }
     val retryable: Boolean
@@ -110,9 +113,19 @@ fun parseErrorBody(body: String): ParsedError {
 }
 
 /** Build the exception for a non-2xx response from an OpenAI-style server. */
-fun errorFromResponse(status: Int, body: String): SttException {
+fun errorFromResponse(status: Int, body: String, retryAfter: String? = null): SttException {
     val (message, suggested, code, limit, service) = parseErrorBody(body)
     return SttException(message.ifEmpty { "HTTP $status" }, classifyStatus(status, message), status, suggested, code, limit, service)
+        .apply { retryAfterMs = parseRetryAfter(retryAfter) }
+}
+
+/** Retry-After in milliseconds: seconds, or an HTTP date; null when absent or unreadable (desktop: parseRetryAfter). */
+fun parseRetryAfter(value: String?, now: Long = System.currentTimeMillis()): Long? {
+    val v = value?.trim().orEmpty()
+    if (v.isEmpty()) return null
+    v.toDoubleOrNull()?.let { return maxOf(0L, Math.round(it * 1000)) }
+    return runCatching { java.time.ZonedDateTime.parse(v, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }
+        .getOrNull()?.let { maxOf(0L, it - now) }
 }
 
 fun classifyStatus(status: Int, message: String): SttErrorKind = when {
@@ -338,7 +351,7 @@ object SttClient {
                 releaseUnsupported.add(base)
                 return null
             }
-            if (!r.isSuccessful) throw errorFromResponse(r.code, r.body?.string() ?: "")
+            if (!r.isSuccessful) throw errorFromResponse(r.code, r.body?.string() ?: "", r.header("retry-after"))
             val json = JSONObject(r.body?.string() ?: "{}")
             val stt = json.optJSONObject("stt") ?: JSONObject()
             val segments = stt.optJSONArray("segments")
@@ -462,7 +475,7 @@ object SttClient {
             }
         }
         res.use { r ->
-            if (!r.isSuccessful) throw errorFromResponse(r.code, r.body?.string() ?: "")
+            if (!r.isSuccessful) throw errorFromResponse(r.code, r.body?.string() ?: "", r.header("retry-after"))
             val contentType = r.header("content-type") ?: ""
             val bodyText = r.body?.string() ?: ""
             var text = bodyText

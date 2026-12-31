@@ -24,7 +24,7 @@ import {
   type ConvexLink,
   USAGE_FLUSH_MS
 } from './state'
-import { handleTimelineAudio, handleTimelineObject, handleTimelineRefine, sweepTimelineObjects, type TimelineStore } from './timeline'
+import { handleTimelineAudio, handleTimelineObject, handleTimelineRefine, kvTimelineLimit, sweepTimelineObjects, type TimelineStore } from './timeline'
 import { replayUsage, spillUsage, type UsageKv } from './usage-kv'
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -199,7 +199,8 @@ export async function handle(request: Request, env: Env, ctx: Ctx, fetcher: type
     if (path === '/v1/messages') return await handleMessages(hooks, identity, request, fetcher)
     if (path === '/v1/dictate/release') return await handleDictateRelease(hooks, identity, request)
     if (path === '/v1/finish') return await handleFinish(hooks, identity, request)
-    if (path === '/v1/timeline/audio') return await handleTimelineAudio(request, timelineStore(env), link, hooks, identity)
+    if (path === '/v1/timeline/audio')
+      return await handleTimelineAudio(request, timelineStore(env), link, hooks, identity, env.USAGE_KV ? kvTimelineLimit(env.USAGE_KV) : null)
     if (path === '/v1/timeline/refine') return await handleTimelineRefine(request, timelineStore(env), link, hooks, identity)
     return gatewayError(404, 'bad_request', 'Not found')
   } catch (err) {

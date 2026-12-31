@@ -1,4 +1,7 @@
 {
+  "overrides": {
+    "ws": "8.23.4"
+  },
   "name": "@murmur/ephemeris-updates",
   "version": "0.1.0",
   "description": "Ephemeris desktop update feed: a private, GitHub-Releases-shaped feed on Workers Free + R2.",
